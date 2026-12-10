@@ -207,7 +207,7 @@ assert.equal(status.qnm_rf.satellite_relay.spend, false);
 assert.equal(status.qnm_rf.paid_satellite_spend, false);
 assert.equal(status.cap7_registrar_live, false);
 assert.equal(status.public_icann, false);
-assert.deepEqual(status.locks, { softwares: 42, mcp_tools: 36 });
+assert.deepEqual(status.locks, { softwares: 42, mcp_tools: 37 });
 const enabled = meshRadios({ confirm: true });
 assert.equal(enabled.ok, true);
 assert.equal(enabled.code, "AZI-MESH-RADIOS");

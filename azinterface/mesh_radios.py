@@ -135,7 +135,7 @@ def mesh_radios_tile(payload: dict[str, Any] | None = None, env: Any | None = No
         "not_a_second_internet": True,
         "bearers": ["suite-presence"] if radios_on else [],
         "env_radios": env_radios,
-        "locks": {"softwares": 42, "mcp_tools": 36},
+        "locks": {"softwares": 42, "mcp_tools": 37},
         "note": NOTE,
         "qnm_rf": rf_band_cite(),
     }
