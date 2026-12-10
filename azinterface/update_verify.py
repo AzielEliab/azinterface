@@ -4,7 +4,8 @@ Same canonical bytes, manifest hash, and refusal codes as aziel-runtime
 ``tools/auto_update_verify.py`` and ``src/auto-update/manifest.js``. Fail closed.
 
 The published pin vouches for product ``aziel-runtime`` only. AZInterface does
-not generate a release key and does not ship an azinterface pin.
+not generate a release key and does not ship an azinterface pin. Provisioning
+that product key is an owner decision. A key with no product scope fails closed.
 
 Author: Aziel Eliab. SPDX-License-Identifier: Apache-2.0
 """
@@ -22,6 +23,9 @@ SPEC = "AZ-UPDATE-MANIFEST-1.0"
 RELEASE_PUBLIC_KEY = "_3mc9CfQWexUWcyqDadNoQLjb6fFFPRv_XfWirwuH9s"
 RELEASE_KEY_FINGERPRINT = "822b409723b81a0dc3fe3f132a2cb95b72b1ec2b2b16c055c526b627132a4ce8"
 RELEASE_KEY_PRODUCTS = ("aziel-runtime",)
+# Built-in product-scoped release keys. azinterface is absent on purpose.
+# Provisioning an azinterface release public key is an owner decision.
+PRODUCT_RELEASE_KEYS = {"aziel-runtime": RELEASE_PUBLIC_KEY}
 ACCEPTED_CHANNELS = ("stable",)
 ARTIFACT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.I)
@@ -161,13 +165,38 @@ def parse_manifest_text(text: object) -> dict[str, Any] | None:
     return loaded
 
 
+def key_authorizes_product(public_key: object, product: object, *, product_scoped: bool = False) -> bool:
+    """True when ``public_key`` is the trusted release key for ``product``.
+
+    The published pin is trusted for ``aziel-runtime`` only. No other product
+    has a built-in key. A non-pin key authorizes ``azinterface`` only when the
+    caller has already bound it with ``product_scoped``. This function does
+    not generate a key.
+    """
+    if not isinstance(public_key, str) or not isinstance(product, str):
+        return False
+    if public_key == RELEASE_PUBLIC_KEY:
+        return product in RELEASE_KEY_PRODUCTS and PRODUCT_RELEASE_KEYS.get(product) == public_key
+    if product in RELEASE_KEY_PRODUCTS or product in PRODUCT_RELEASE_KEYS:
+        return False
+    if product != "azinterface" or product_scoped is not True:
+        return False
+    return fingerprint(public_key) is not None
+
+
 def verify_manifest(
     manifest: object,
     signature: object,
     state: object,
-    public_key: str | None = RELEASE_PUBLIC_KEY,
+    public_key: str | None = None,
+    *,
+    product_scoped: bool = False,
 ) -> dict[str, Any]:
-    """Decide whether a manifest may be applied. Pure aside from signature math."""
+    """Decide whether a manifest may be applied. Pure aside from signature math.
+
+    An omitted key is ``UPDATE-NO-KEY``. The published runtime pin is not the
+    default. It authorizes ``aziel-runtime`` only.
+    """
     if not public_key:
         return {"ok": False, "code": "UPDATE-NO-KEY"}
     if not shape_ok(manifest):
@@ -176,7 +205,7 @@ def verify_manifest(
         return {"ok": False, "code": "UPDATE-MANIFEST-SHAPE"}
     if not isinstance(state, dict) or manifest["product"] != state.get("product"):
         return {"ok": False, "code": "UPDATE-PRODUCT"}
-    if public_key == RELEASE_PUBLIC_KEY and manifest["product"] not in RELEASE_KEY_PRODUCTS:
+    if not key_authorizes_product(public_key, manifest["product"], product_scoped=product_scoped):
         return {"ok": False, "code": "UPDATE-NO-KEY"}
     if manifest["channel"] not in ACCEPTED_CHANNELS:
         return {"ok": False, "code": "UPDATE-CHANNEL-REFUSED"}

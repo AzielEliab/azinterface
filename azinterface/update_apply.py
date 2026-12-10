@@ -11,8 +11,10 @@ or world-writable trust anchor is not configured. A symlink is not followed.
 One exclusive lock covers recovery and apply. The floor is not lowered.
 
 The published runtime pin does not vouch for product ``azinterface``. No
-release URL is invented. Mesh membership flags are not a carrier. Paid
-satellite relay stays HELD.
+release URL is invented. A public key is trusted only when it is product-scoped.
+AZInterface does not generate a release key. Provisioning the azinterface
+release public key is an owner decision. Mesh membership flags are not a
+carrier. Paid satellite relay stays HELD.
 
 Author: Aziel Eliab. SPDX-License-Identifier: Apache-2.0
 """
@@ -72,9 +74,10 @@ TRUST_NEED: tuple[str, ...] = (
     "spec must be AZINTERFACE-UPDATE-TRUST-1.0.",
     "product must be azinterface or aziel-runtime.",
     "public_key must be the raw 32-byte Ed25519 release public key for that product, base64url. AZInterface does not generate one and does not ship an azinterface pin.",
+    "release_key_scope must equal product. Without that scope the key is not a product-scoped release key and the update path is UPDATE-NO-KEY. Provisioning the azinterface release public key is an owner decision.",
     "The published runtime pin vouches for product aziel-runtime only. Its fingerprint is "
     + V.RELEASE_KEY_FINGERPRINT
-    + ". Using that pin for product azinterface is UPDATE-NO-KEY.",
+    + ". Using that pin for product azinterface is UPDATE-NO-KEY. A different key for product aziel-runtime is also UPDATE-NO-KEY.",
     "auto_update must be true to apply. The default is false (UPDATE-OFF). AUTO_UPDATE=on is the same switch.",
     "platform defaults to userspace. android, ios, macos, windows, and worker stage a verified artifact and do not activate it.",
     "Offline artifact directory: .azinterface/update/incoming/ with manifest.json, manifest.sig, and the file named by artifact.name. envelope.json is accepted in place of the two manifest files.",
@@ -92,11 +95,11 @@ TRUST_NEED: tuple[str, ...] = (
 BOUNDARY: tuple[str, ...] = (
     "Activation on platform userspace is a generation directory under .azinterface/update/generations. It does not replace the running interpreter, a phone bundle, or a store signature.",
     "android, ios, macos, windows, and worker stage a verified artifact and leave activated false. install_route is system or unsupported. platform_signature_bypassed stays false.",
-    "The published runtime pin vouches for product aziel-runtime only. No AZInterface release key is shipped.",
+    "The published runtime pin vouches for product aziel-runtime only. No AZInterface release key is shipped. Provisioning one is an owner decision.",
     "Artifact bytes are authenticated by length and sha256, including a zero-length file, before activation, recovery, or a floor increase.",
     "The trust anchor is refused when it is a symlink, or when the file or update directory is group-writable or world-writable.",
     "Only a root-owned sticky directory stops the ancestor walk. A sticky directory owned by this user is checked, then the walk continues.",
-    "Ancestors are checked again immediately before the activation rename. That rename is renameat on a directory fd opened with O_DIRECTORY|O_NOFOLLOW after the check. A chmod in the gap between that check and the open can still be missed. After the fd is open, renaming the directory path does not retarget it.",
+    "Activation opens generations with O_DIRECTORY|O_NOFOLLOW from directory fds and checks owner and mode on those fds before renameat. Group write and world write on generations, on the update directory, or on staging are refused. A same-user chmod after the last fd mode check and before renameat can still widen that directory. Another user cannot chmod it. Renaming the path does not retarget the fd.",
     "Recovery and apply share one exclusive lock file. The floor is not lowered.",
     "Track 2 LAN sessions are not implemented. mesh:file is a local inbox, not a second device and not a radio.",
     "Paid satellite_relay stays HELD. Carrier hardware on this process is absent. Membership flags are not delivery.",
@@ -105,7 +108,7 @@ BOUNDARY: tuple[str, ...] = (
 )
 
 NEXT: tuple[str, ...] = (
-    "Operator writes .azinterface/update/trust.json mode 0600 or 0644, with a real azinterface release public key and auto_update true.",
+    "Owner provisions the azinterface release public key. This module does not generate one. Operator then writes .azinterface/update/trust.json mode 0600 or 0644, with that key, release_key_scope azinterface, and auto_update true.",
     "A signed stable manifest and artifact, offline in incoming/, or an operator https release_url.",
     "A phone or store build stays staged until the operator uses that system's installer. This module does not apply it.",
     "A Track 2 session with a demonstrated LAN peer would be required before mesh:lan could mean hardware. It is not implemented.",
@@ -332,6 +335,7 @@ def _blank_trust(code: str, *, enabled: bool = False, refused: bool = False) -> 
         "product": "azinterface",
         "public_key": None,
         "key_fingerprint": None,
+        "product_scoped": False,
         "release_url": None,
         "established_runtime_release": False,
         "platform": "userspace",
@@ -410,29 +414,72 @@ def load_trust(root: Path | str) -> dict[str, Any]:
     release = _https_url(loaded.get("release_url")) if isinstance(loaded.get("release_url"), str) else None
     base["release_url"] = release
     key_text = loaded.get("public_key")
+    scope_field = loaded.get("release_key_scope")
+    if scope_field is not None and not isinstance(scope_field, str):
+        return _blank_trust("UPDATE-TRUST-REFUSED", refused=True)
     if key_text in (None, "") and product == "aziel-runtime":
         key_text = V.RELEASE_PUBLIC_KEY
     if not isinstance(key_text, str) or "PRIVATE" in key_text or "BEGIN " in key_text:
         base["code"] = "UPDATE-NO-KEY"
+        if product == "azinterface":
+            base["need"] = [_UNSCOPED_NEED]
         return base
     digest = V.fingerprint(key_text.strip())
     if digest is None:
         base["code"] = "UPDATE-NO-KEY"
+        if product == "azinterface":
+            base["need"] = [_UNSCOPED_NEED]
         return base
-    if key_text.strip() == V.RELEASE_PUBLIC_KEY and product not in V.RELEASE_KEY_PRODUCTS:
+    key_text = key_text.strip()
+    if key_text == V.RELEASE_PUBLIC_KEY and product not in V.RELEASE_KEY_PRODUCTS:
         base["configured"] = False
         base["public_key"] = None
+        base["product_scoped"] = False
         base["code"] = "UPDATE-NO-KEY"
         base["need"] = [
-            "The published runtime pin does not vouch for product azinterface. Put an azinterface release public key in public_key, or set product to aziel-runtime."
+            "The published runtime pin does not vouch for product azinterface. Put an azinterface release public key in public_key, or set product to aziel-runtime. Provisioning that key is an owner decision. AZInterface does not generate one."
         ]
         return base
-    base["public_key"] = key_text.strip()
+    if not _scope_matches(product, key_text, scope_field):
+        base["configured"] = False
+        base["public_key"] = None
+        base["product_scoped"] = False
+        base["code"] = "UPDATE-NO-KEY"
+        base["need"] = [_RUNTIME_ONLY_NEED if product == "aziel-runtime" else _UNSCOPED_NEED]
+        return base
+    base["public_key"] = key_text
     base["key_fingerprint"] = digest
+    base["product_scoped"] = True
     base["configured"] = True
     base["code"] = "UPDATE-OK"
     base["need"] = []
     return base
+
+
+_UNSCOPED_NEED = (
+    "No product-scoped release key is trusted for azinterface. "
+    "Provisioning the azinterface release public key is an owner decision. "
+    "AZInterface does not generate one. Set release_key_scope to azinterface only for the key the owner chose. "
+    "The published runtime pin is not that key."
+)
+_RUNTIME_ONLY_NEED = (
+    "Product aziel-runtime trusts the published runtime pin only. "
+    "A different public key is not that product-scoped release key. "
+    "Provisioning any other release key is an owner decision. AZInterface does not generate one."
+)
+
+
+def _scope_matches(product: str, key_text: str, scope_field: object) -> bool:
+    """The key is product-scoped for ``product``. Does not generate a key."""
+    if product == "aziel-runtime":
+        if key_text != V.RELEASE_PUBLIC_KEY:
+            return False
+        return scope_field in (None, "aziel-runtime")
+    if product != "azinterface":
+        return False
+    if key_text == V.RELEASE_PUBLIC_KEY:
+        return False
+    return scope_field == "azinterface"
 
 
 def _cap_of(value: object) -> int:
@@ -771,14 +818,90 @@ def _dir_entry(fd: int, name: str) -> bool:
     return True
 
 
-def _activate_rename(gen: Path) -> None:
-    """Rename staging to current relative to a verified generations directory fd."""
+def _fd_anchor_ok(info: os.stat_result, *, strict: bool, euid: int) -> bool:
+    """Owner and mode taken from an open directory fd, not from an earlier path check."""
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    if strict:
+        return info.st_uid == euid and not info.st_mode & _LOOSE
+    return ancestor_verdict(info.st_mode, info.st_uid, euid) != "unsafe"
+
+
+def _open_anchored(path: Path) -> int:
+    """Open ``path`` with ``O_DIRECTORY|O_NOFOLLOW`` and check mode on that fd.
+
+    Ancestors are opened with ``openat`` from the parent fd. A chmod that lands
+    before this open is visible on ``fstat``. The returned fd is not retargeted
+    if the path is renamed afterward. Caller closes the fd.
+    """
+    path = Path(os.path.abspath(path))
+    euid = os.geteuid()
+    chain = [path]
+    current = path.parent
+    seen: set[Path] = set()
+    while current not in seen:
+        seen.add(current)
+        chain.append(current)
+        try:
+            info = current.lstat()
+        except OSError as exc:
+            raise U.UpdateRefuse("UPDATE-TRUST-REFUSED") from exc
+        verdict = ancestor_verdict(info.st_mode, info.st_uid, euid)
+        if verdict == "unsafe":
+            raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
+        if verdict == "boundary":
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    chain.reverse()
     flags = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW
-    fd = os.open(gen, flags)
+    fd = os.open(chain[0], flags)
+    try:
+        for index, node in enumerate(chain):
+            info = os.fstat(fd)
+            strict = node == path or node == path.parent
+            if not _fd_anchor_ok(info, strict=strict, euid=euid):
+                raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
+            if index + 1 == len(chain):
+                owned = fd
+                fd = -1
+                return owned
+            try:
+                child = os.open(chain[index + 1].name, flags, dir_fd=fd)
+            except OSError as exc:
+                raise U.UpdateRefuse("UPDATE-TRUST-REFUSED") from exc
+            os.close(fd)
+            fd = child
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
+
+
+def _activate_rename(gen: Path, confirm: Callable[[], None]) -> None:
+    """Rename staging to current on a generations fd whose mode was just checked.
+
+    ``confirm`` runs only after that mode check and before renameat, so a
+    loose directory is refused before its bytes are treated as ready.
+    """
+    euid = os.geteuid()
+    fd = _open_anchored(gen)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-            raise _Unsafe("generation directory")
+        if not _fd_anchor_ok(info, strict=True, euid=euid):
+            raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
+        try:
+            staging_info = os.stat("staging", dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            raise _Unsafe("generation directory") from exc
+        if not _fd_anchor_ok(staging_info, strict=True, euid=euid):
+            raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
+        confirm()
+        info = os.fstat(fd)
+        if not _fd_anchor_ok(info, strict=True, euid=euid):
+            raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
         if _dir_entry(fd, "current"):
             os.rename("current", "previous", src_dir_fd=fd, dst_dir_fd=fd)
         os.rename("staging", "current", src_dir_fd=fd, dst_dir_fd=fd)
@@ -884,7 +1007,8 @@ class InterfaceUpdateHost:
         self.receipt_path = self.home / "receipts.jsonl"
         self.intent_path = self.home / "intent.json"
         self.product = str(trust.get("product") or "azinterface")
-        self.public_key = trust.get("public_key") if trust.get("configured") is True else None
+        self.product_scoped = trust.get("product_scoped") is True and trust.get("configured") is True
+        self.public_key = trust.get("public_key") if self.product_scoped else None
         self.enabled = trust.get("enabled") is True and trust.get("trust_refused") is not True
         self.cap = int(trust.get("max_bytes") or DEFAULT_MAX)
         self.platform = _platform_of(trust, self.hooks)
@@ -1115,12 +1239,12 @@ class InterfaceUpdateHost:
     def swap(self) -> None:
         """Activate staging with renameat on a directory fd.
 
-        Ancestors are read again immediately before that open. The residual
-        window is the gap between that read and the open: a chmod there can
-        still be missed. Once the fd is open, renaming the path does not
-        retarget it.
+        The fd is opened with ``O_DIRECTORY|O_NOFOLLOW`` and its mode is
+        checked before the rename. A chmod that lands before that open is
+        refused. A same-user chmod after the last mode check and before
+        renameat can still widen the directory. Another user cannot chmod it.
+        Renaming the path does not retarget the fd.
         """
-        current = self.gen / "current"
         previous = self.gen / "previous"
         staging = self.gen / "staging"
         proof = self._proof(staging)
@@ -1135,7 +1259,16 @@ class InterfaceUpdateHost:
             _clear(previous)
         if _ancestors_block(self.home) or _dir_unsafe(self.home):
             raise U.UpdateRefuse("UPDATE-TRUST-REFUSED")
-        _activate_rename(self.gen)
+        hook = self.hooks.get("before_generation_open")
+        if callable(hook):
+            hook(self.gen)
+
+        def confirm() -> None:
+            again = self._proof(staging)
+            if again is None or again["seq"] != proof["seq"] or again["sha256"] != proof["sha256"] or again["size"] != proof["size"]:
+                raise _Unsafe("staged bytes do not authenticate")
+
+        _activate_rename(self.gen, confirm)
         self._swapped = True
 
     def health_check(self) -> bool:
@@ -1226,6 +1359,8 @@ class InterfaceUpdateHost:
     def _proof(self, directory: Path) -> dict[str, Any] | None:
         """Signature plus the actual artifact bytes. Empty bytes are not skipped."""
         if _is_symlink(directory) or not directory.is_dir() or not self.public_key:
+            return None
+        if not V.key_authorizes_product(self.public_key, self.product, product_scoped=self.product_scoped):
             return None
         ready = directory / "READY"
         manifest_path = directory / "manifest.json"
@@ -1321,9 +1456,16 @@ def _apply_candidate(host: InterfaceUpdateHost, candidate: Mapping[str, Any], so
     data = candidate.get("data") if isinstance(candidate.get("data"), (bytes, bytearray)) else b""
     if candidate.get("path") is True:
         return _refuse(host, "UPDATE-PATH", source)
-    pre = V.verify_manifest(manifest, signature, host.load(), host.public_key)
+    pre = V.verify_manifest(manifest, signature, host.load(), host.public_key, product_scoped=host.product_scoped)
     if candidate.get("skip_read") is True and pre.get("ok") is not True:
-        return U.apply_offer(host, {"manifest": manifest, "signature": signature}, source, lambda _manifest: None, host.public_key)
+        return U.apply_offer(
+            host,
+            {"manifest": manifest, "signature": signature},
+            source,
+            lambda _manifest: None,
+            host.public_key,
+            product_scoped=host.product_scoped,
+        )
     if pre.get("ok") is True and isinstance(manifest, dict):
         declared = manifest["artifact"]["size"]
         if candidate.get("bound") is True or declared > host.cap or len(data) > host.cap:
@@ -1344,6 +1486,7 @@ def _apply_candidate(host: InterfaceUpdateHost, candidate: Mapping[str, Any], so
         source,
         lambda _manifest: bytes(data),
         host.public_key,
+        product_scoped=host.product_scoped,
     )
 
 
@@ -1474,14 +1617,14 @@ def _adopt_body(
         decision = _refuse(host, "UPDATE-TRUST-REFUSED", "offline")
         return _public(host, trust, decision, event, mesh=None, internet={"attempted": False, "code": None})
     if host.enabled is not True:
-        decision = U.apply_offer(host, None, "offline", lambda _manifest: None, host.public_key)
+        decision = U.apply_offer(host, None, "offline", lambda _manifest: None, host.public_key, product_scoped=host.product_scoped)
         return _public(host, trust, decision, event, mesh=None, internet={"attempted": False, "code": None})
-    if trust.get("configured") is not True or not host.public_key:
+    if trust.get("configured") is not True or not host.public_key or host.product_scoped is not True:
         decision = U.apply_offer(host, None, "offline", lambda _manifest: None, None)
         return _public(host, trust, decision, event, mesh=None, internet={"attempted": False, "code": None})
 
     host.offline = True
-    mesh = U.on_peer_contact(host, host.public_key)
+    mesh = U.on_peer_contact(host, host.public_key, product_scoped=host.product_scoped)
     if candidate is not None:
         source = str(candidate.get("source") or "offline")
         if source.startswith("mesh:"):
@@ -1519,11 +1662,17 @@ def _adopt_body(
     offer = host._offer if isinstance(host._offer, dict) else None
     pre_ok = False
     if isinstance(offer, dict) and isinstance(offer.get("manifest"), dict):
-        pre_ok = V.verify_manifest(offer.get("manifest"), offer.get("signature"), host.load(), host.public_key).get("ok") is True
+        pre_ok = V.verify_manifest(
+            offer.get("manifest"),
+            offer.get("signature"),
+            host.load(),
+            host.public_key,
+            product_scoped=host.product_scoped,
+        ).get("ok") is True
     if host._bound and pre_ok and offer is not None and offer.get("refused") is not True:
         decision = _refuse(host, "UPDATE-BOUND", "online")
         return _public(host, trust, decision, event, mesh=mesh, internet={"attempted": True, "code": "UPDATE-BOUND"})
-    decision = U.on_internet_reach(host, host.public_key)
+    decision = U.on_internet_reach(host, host.public_key, product_scoped=host.product_scoped)
     internet = {"attempted": True, "code": decision.get("code"), "live": False}
     return _public(host, trust, decision, event, mesh=mesh, internet=internet)
 
@@ -1632,6 +1781,7 @@ def _public(
         "enabled": host.enabled is True,
         "product": host.product,
         "key_pinned": bool(host.public_key) and trust.get("configured") is True,
+        "product_scoped": host.product_scoped is True,
         "key_fingerprint": trust.get("key_fingerprint") if trust.get("configured") is True else None,
         "need": list(trust.get("need") or []),
         "recovered": host.recovered,
@@ -1675,7 +1825,7 @@ def _summary(code: str, activated: bool, staged: bool, platform: str) -> str:
     if code == "UPDATE-OFF":
         return "Signed update is off. Operator trust is not configured."
     if code == "UPDATE-NO-KEY":
-        return "Signed update is not ready. The trust anchor has no key for this product."
+        return "Signed update is not ready. No product-scoped release key is trusted for this product. Key provisioning is an owner decision."
     if code == "UPDATE-TRUST-REFUSED":
         return "The trust anchor was refused. A private key, a symlink, or a writable trust file is not accepted."
     if code == "UPDATE-NO-RELEASE":
@@ -1718,6 +1868,7 @@ def _static_report(code: str, event: str, *, configured: bool, refused: bool = F
         "enabled": False,
         "trust_refused": refused,
         "product": "azinterface",
+        "product_scoped": False,
         "need": list(TRUST_NEED),
         "recovered": None,
         "bytes_authenticated": False,
@@ -1746,6 +1897,7 @@ def trust_view(root: Path | str) -> dict[str, Any]:
         "product": trust.get("product"),
         "platform": trust.get("platform"),
         "key_fingerprint": trust.get("key_fingerprint") if trust.get("configured") is True else None,
+        "product_scoped": trust.get("product_scoped") is True,
         "code": code,
         "radio_phy": False,
         "second_device": False,
