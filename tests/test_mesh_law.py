@@ -79,7 +79,7 @@ def test_mesh_radios_status_is_on_and_names_stay_names() -> None:
     assert tile["qnm_rf"]["paid_satellite_spend"] is False
     assert tile["cap7_name_only"] is True
     assert tile["cap7_registrar_live"] is False
-    assert tile["locks"] == {"softwares": 42, "mcp_tools": 36}
+    assert tile["locks"] == {"softwares": 42, "mcp_tools": 37}
     enabled = mesh_radios_tile({"confirm": True})
     assert enabled["ok"] is True
     assert enabled["code"] == "AZI-MESH-RADIOS"

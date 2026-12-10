@@ -443,7 +443,7 @@ export function meshRadios(payload, env) {
     not_a_second_internet: true,
     bearers: radiosOn ? ["suite-presence"] : [],
     env_radios: envRadios,
-    locks: { softwares: 42, mcp_tools: 36 },
+    locks: { softwares: 42, mcp_tools: 37 },
     note: MESH_RADIOS_NOTE,
     qnm_rf: rfBandCite(),
   };
