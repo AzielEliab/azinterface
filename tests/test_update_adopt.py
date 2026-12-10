@@ -80,16 +80,22 @@ def _manifest(blob: bytes, *, seq: int, product: str = "azinterface", channel: s
 
 
 def _trust(root: Path, public: str | None, **extra) -> Path:
+    scope = extra.pop("release_key_scope", "match")
+    product = extra.pop("product", "azinterface")
     home = root / "update"
     home.mkdir(parents=True, exist_ok=True)
     os.chmod(home, 0o700)
     body = {
         "spec": "AZINTERFACE-UPDATE-TRUST-1.0",
-        "product": extra.pop("product", "azinterface"),
+        "product": product,
         "auto_update": extra.pop("auto_update", True),
     }
     if public is not None:
         body["public_key"] = public
+    if scope == "match":
+        body["release_key_scope"] = product
+    elif scope is not None:
+        body["release_key_scope"] = scope
     body.update(extra)
     path = home / "trust.json"
     path.write_text(json.dumps(body), encoding="utf-8")
@@ -813,6 +819,129 @@ def test_concurrent_updates_share_a_lock_and_a_killed_holder_does_not_stick(tmp_
     assert resumed["code"] != "UPDATE-LOCK"
     assert _floor(tmp_path) == 8
     assert _active(tmp_path) == same
+
+
+def _trust_unscoped(root: Path, public: str, *, product: str = "azinterface") -> None:
+    """Operator file with a key and no product scope. Not an owner-provisioned release key."""
+    home = root / "update"
+    home.mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    body = {
+        "spec": "AZINTERFACE-UPDATE-TRUST-1.0",
+        "product": product,
+        "auto_update": True,
+        "public_key": public,
+    }
+    path = home / "trust.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def test_unscoped_key_fails_closed_and_scoped_key_stays_on_its_product(tmp_path: Path) -> None:
+    """SEC-028: no product-scoped release key, cross-product signature, then an authorized artifact."""
+    private, public = _keys()
+    other, other_public = _keys()
+    blob = b"scoped-note"
+    _trust_unscoped(tmp_path, public)
+    refused, _manifest_row = _run(tmp_path, private, blob, 1)
+    assert refused["code"] == "UPDATE-NO-KEY"
+    assert refused["configured"] is False
+    assert refused["product_scoped"] is False
+    assert refused["activated"] is False
+    assert refused["applied"] is False
+    assert refused["live"] is False
+    assert _active(tmp_path) is None
+    assert any("owner decision" in item for item in refused["need"])
+    assert public not in json.dumps(refused)
+
+    runtime_home = tmp_path / "runtime-product"
+    _trust_unscoped(runtime_home, public, product="aziel-runtime")
+    runtime_blob = b"not-the-runtime-pin"
+    runtime_manifest = _manifest(runtime_blob, seq=1, product="aziel-runtime")
+    _drop(runtime_home, runtime_manifest, _sign(private, runtime_manifest), runtime_blob)
+    cross = on_app_lifecycle(runtime_home, "cli")
+    assert cross["code"] == "UPDATE-NO-KEY"
+    assert cross["activated"] is False
+    assert cross["applied"] is False
+    assert cross["product"] == "aziel-runtime"
+    assert _active(runtime_home) is None
+
+    _trust(tmp_path, RELEASE_PUBLIC_KEY, product="azinterface", release_key_scope="azinterface")
+    pin_manifest = _manifest(b"pin-bytes", seq=2)
+    _drop(tmp_path, pin_manifest, _sign(other, pin_manifest), b"pin-bytes")
+    pin = on_app_lifecycle(tmp_path, "cli")
+    assert pin["code"] == "UPDATE-NO-KEY"
+    assert pin["activated"] is False
+    assert _active(tmp_path) is None
+
+    _trust(tmp_path, public, release_key_scope="aziel-runtime")
+    mismatched = on_app_lifecycle(tmp_path, "cli")
+    assert mismatched["code"] == "UPDATE-NO-KEY"
+    assert mismatched["activated"] is False
+
+    _trust(tmp_path, public)
+    _trust(runtime_home, other_public, product="aziel-runtime")
+    stolen = _manifest(b"stolen", seq=3, product="aziel-runtime")
+    _drop(runtime_home, stolen, _sign(other, stolen), b"stolen")
+    stolen_result = on_app_lifecycle(runtime_home, "cli")
+    assert stolen_result["code"] == "UPDATE-NO-KEY"
+    assert stolen_result["activated"] is False
+    assert _active(runtime_home) is None
+
+    adopted, _manifest_row = _run(tmp_path, private, blob, 4)
+    assert adopted["code"] == "UPDATE-OK"
+    assert adopted["activated"] is True
+    assert adopted["applied"] is True
+    assert adopted["product_scoped"] is True
+    assert adopted["product"] == "azinterface"
+    assert adopted["live"] is False
+    assert _active(tmp_path) == blob
+    wrong = _manifest(b"cross", seq=5, product="aziel-runtime")
+    _drop(tmp_path, wrong, _sign(private, wrong), b"cross")
+    cross_artifact = on_app_lifecycle(tmp_path, "cli")
+    assert cross_artifact["code"] == "UPDATE-PRODUCT"
+    assert cross_artifact["applied"] is False
+    assert cross_artifact["activated"] is False
+    assert _active(tmp_path) == blob
+    assert _floor(tmp_path) == 4
+
+
+def test_activation_gap_cannot_adopt_an_untrusted_artifact(tmp_path: Path) -> None:
+    """SEC-029: a chmod in the check-to-open gap must not activate untrusted bytes."""
+    private, public = _keys()
+    app = tmp_path / "app"
+    app.mkdir()
+    os.chmod(app, 0o755)
+    _trust(app, public)
+    blob = b"trusted-bytes"
+    manifest = _manifest(blob, seq=1)
+    _drop(app, manifest, _sign(private, manifest), blob)
+
+    def before_ready(staging: Path) -> None:
+        os.chmod(staging.parent, 0o777)
+
+    loose = on_app_lifecycle(app, "cli", {"before_ready": before_ready})
+    assert loose["code"] == "UPDATE-TRUST-REFUSED"
+    assert loose["activated"] is False
+    assert loose["applied"] is False
+    assert _active(app) is None
+    assert _floor(app) in (None, 0)
+    os.chmod(app / "update" / "generations", 0o700)
+
+    def open_gap(gen: Path) -> None:
+        os.chmod(app, 0o777)
+        os.chmod(gen, 0o777)
+        (gen / "staging" / "artifact.bin").write_bytes(b"UNTRUSTED-ARTIFACT")
+
+    raced = on_app_lifecycle(app, "cli", {"before_generation_open": open_gap})
+    assert raced["code"] == "UPDATE-TRUST-REFUSED"
+    assert raced["activated"] is False
+    assert raced["applied"] is False
+    assert raced["live"] is False
+    assert _active(app) != b"UNTRUSTED-ARTIFACT"
+    assert _active(app) is None
+    assert _floor(app) in (None, 0)
+    os.chmod(app, 0o755)
 
 
 def test_cli_sidenet_suite_and_ui_call_the_same_check(tmp_path: Path, monkeypatch, capsys) -> None:

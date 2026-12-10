@@ -56,7 +56,15 @@ def _trust(home: Path, public: str) -> None:
     os.chmod(update, 0o700)
     path = update / "trust.json"
     path.write_text(
-        json.dumps({"spec": "AZINTERFACE-UPDATE-TRUST-1.0", "product": "azinterface", "public_key": public, "auto_update": False}),
+        json.dumps(
+            {
+                "spec": "AZINTERFACE-UPDATE-TRUST-1.0",
+                "product": "azinterface",
+                "public_key": public,
+                "release_key_scope": "azinterface",
+                "auto_update": False,
+            }
+        ),
         encoding="utf-8",
     )
     os.chmod(path, 0o600)

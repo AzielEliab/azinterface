@@ -2,7 +2,8 @@
 
 Same codes and the same lattice primary and secondary tips as aziel-runtime
 ``tools/auto_update_updater.py``. Default OFF. ``live`` stays false.
-An empty release key refuses ``UPDATE-NO-KEY`` and does not fetch.
+An omitted release key refuses ``UPDATE-NO-KEY`` and does not fetch.
+The published runtime pin is not the default key.
 
 This module does not open a socket. Reachability is whatever the host reports.
 There is no default probe of a public host.
@@ -124,7 +125,9 @@ def apply_offer(
     offer: object,
     source: str,
     fetch_bytes: Callable[[dict[str, Any]], object],
-    public_key: str | None = V.RELEASE_PUBLIC_KEY,
+    public_key: str | None = None,
+    *,
+    product_scoped: bool = False,
 ) -> dict[str, Any]:
     """Apply one signed offer. ``source`` is ``online``, ``offline``, or ``mesh:<carrier>``."""
     state = host.load()
@@ -166,6 +169,7 @@ def apply_offer(
             offer.get("signature") if isinstance(offer, dict) else None,
             state,
             public_key,
+            product_scoped=product_scoped,
         )
     except Exception:
         verdict = {"ok": False, "code": "UPDATE-MANIFEST-SHAPE"}
@@ -205,15 +209,15 @@ def apply_offer(
     return done(C["ok"], verdict["manifest_hash"], "applied")
 
 
-def check_online(host: Any, public_key: str | None = V.RELEASE_PUBLIC_KEY) -> dict[str, Any]:
+def check_online(host: Any, public_key: str | None = None, *, product_scoped: bool = False) -> dict[str, Any]:
     try:
         offer = host.fetch_release()
     except Exception:
         offer = None
-    return apply_offer(host, offer, "online", host.fetch_artifact, public_key)
+    return apply_offer(host, offer, "online", host.fetch_artifact, public_key, product_scoped=product_scoped)
 
 
-def on_internet_reach(host: Any, public_key: str | None = V.RELEASE_PUBLIC_KEY) -> dict[str, Any]:
+def on_internet_reach(host: Any, public_key: str | None = None, *, product_scoped: bool = False) -> dict[str, Any]:
     if getattr(host, "enabled", False) is not True:
         return {"ok": False, "code": "UPDATE-OFF", "trigger": "internet", "enabled": False, "live": False, "applied": False}
     if not public_key:
@@ -241,13 +245,13 @@ def on_internet_reach(host: Any, public_key: str | None = V.RELEASE_PUBLIC_KEY) 
             "applied": False,
             "enabled": True,
         }
-    out = check_online(host, public_key)
+    out = check_online(host, public_key, product_scoped=product_scoped)
     out["trigger"] = "internet"
     out["live"] = False
     return out
 
 
-def on_peer_contact(host: Any, public_key: str | None = V.RELEASE_PUBLIC_KEY) -> dict[str, Any]:
+def on_peer_contact(host: Any, public_key: str | None = None, *, product_scoped: bool = False) -> dict[str, Any]:
     """Walk Plane P carriers. This process reports every carrier absent."""
     if getattr(host, "enabled", False) is not True:
         return {"ok": False, "code": "UPDATE-OFF", "trigger": "mesh", "enabled": False, "live": False, "applied": False}
@@ -314,6 +318,7 @@ def on_peer_contact(host: Any, public_key: str | None = V.RELEASE_PUBLIC_KEY) ->
         "mesh:" + carrier,
         lambda _manifest: fetched,
         public_key,
+        product_scoped=product_scoped,
     )
     result.update(_mesh_flags(carrier))
     result["trigger"] = "mesh"
