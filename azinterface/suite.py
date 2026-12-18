@@ -573,7 +573,7 @@ class Suite:
         if cached is not None:
             return cached
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=8)
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=8, env=_child_env())
             text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         except (OSError, subprocess.TimeoutExpired):
             text = ""
@@ -1405,6 +1405,7 @@ class Suite:
                 capture_output=True,
                 text=True,
                 timeout=90,
+                env=_child_env(),
             )
             if made.returncode != 0 or not pip.is_file():
                 detail = (made.stderr or made.stdout or "").strip().splitlines()
