@@ -1208,9 +1208,8 @@ class Suite:
                 project = _find_project(self.vendor / card["slug"] / "src")
                 if project is not None:
                     cwd = project
-        env = os.environ.copy()
+        env = _child_env({"PYTHONUNBUFFERED": "1"})
         env["PATH"] = str(Path(exe).parent) + os.pathsep + env.get("PATH", "")
-        env["PYTHONUNBUFFERED"] = "1"
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1419,7 +1418,7 @@ class Suite:
             capture_output=True,
             text=True,
             timeout=180,
-            env={**os.environ, "PIP_DISABLE_PIP_VERSION_CHECK": "1"},
+            env=_child_env({"PIP_DISABLE_PIP_VERSION_CHECK": "1"}),
         )
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -1832,6 +1831,57 @@ def _find_project(src: Path) -> Path | None:
     return found[0].parent
 
 
+_CHILD_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_OPTIONS",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "VIRTUAL_ENV",
+})
+
+
+def _child_env(
+    extra: dict[str, str] | None = None,
+    *,
+    source: Any = None,
+) -> dict[str, str]:
+    """Build a minimal allowlisted environment for spawned child processes and installers.
+
+    Prevents parent operator/cloud/API secrets from leaking into child software.
+    """
+    src = os.environ if source is None else source
+    out: dict[str, str] = {}
+    for key, val in src.items():
+        if key in _CHILD_ENV_ALLOWLIST or key.startswith("LC_"):
+            out[key] = val
+    if extra:
+        out.update(extra)
+    return out
+
+
 def _find_node_project(src: Path) -> Path | None:
     found = [path for path in src.rglob("package.json") if "node_modules" not in path.parts]
     if not found:
@@ -1845,7 +1895,7 @@ def _install_node(project: Path, root: Path, slug: str) -> None:
     npm = shutil.which("npm")
     if not node or not npm:
         raise RuntimeError("Node.js 20 or newer is required. Install Node.js, then press Start suite again.")
-    env = {**os.environ, "npm_config_fund": "false", "npm_config_audit": "false"}
+    env = _child_env({"npm_config_fund": "false", "npm_config_audit": "false"})
     proc = subprocess.run(
         [npm, "install"],
         cwd=project,
