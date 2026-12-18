@@ -46,6 +46,11 @@ SNAPSHOT = Path(__file__).resolve().parent / "data" / "softwares.json"
 CATALOG_URL = "https://aziel-runtime.vibelock.workers.dev/v1/software"
 # The live catalog leaves AZVPN download_url empty. This is the standalone project archive.
 AZVPN_SOURCE = "https://github.com/AzielEliab/azvpn/archive/refs/heads/main.tar.gz"
+# AUD-081: AZVPN is not auto-installed or auto-started by Start suite unless the operator opts in.
+AZVPN_OPT_IN_ENV = "AZINTERFACE_ENABLE_AZVPN"
+# Optional operator pin for the AZVPN project archive (sha256 hex). Without a known digest the
+# https project archive is refused by _install ("No digest is published for this download").
+AZVPN_SHA256_ENV = "AZINTERFACE_AZVPN_SHA256"
 MAX_DOWNLOAD = 80_000_000
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,48}$")
 OP_RE = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -172,6 +177,7 @@ class Suite:
         vendor: Path | None = None,
         refresh: bool = True,
         suite_port: int = 8880,
+        allow_azvpn_autostart: bool | None = None,
     ) -> None:
         self.vendor = Path(vendor) if vendor is not None else default_vendor()
         self.refresh = refresh
@@ -189,6 +195,7 @@ class Suite:
         self._traj_listen: str | None = None
         self._claimed: set[int] = set()
         self._help_cache: dict[tuple[str, ...], str] = {}
+        self._allow_azvpn_autostart = allow_azvpn_autostart
         self.update_report: dict[str, Any] | None = None
 
     def cards(self) -> list[dict[str, Any]]:
@@ -666,6 +673,12 @@ class Suite:
             shifted["_listen_note"] = reason
         return shifted
 
+    def azvpn_autostart_allowed(self) -> bool:
+        """AUD-081: explicit operator consent for AZVPN auto-install/auto-start on Start suite."""
+        if self._allow_azvpn_autostart is not None:
+            return bool(self._allow_azvpn_autostart)
+        return os.environ.get(AZVPN_OPT_IN_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
     def start(self) -> dict[str, Any]:
         with self._lock:
             if self._job:
@@ -705,11 +718,21 @@ class Suite:
                     before.add(port)
             self._ports_before = before
             vpn = next((card for card in cards if card["slug"] == "azvpn"), None)
-            if vpn is not None:
+            if vpn is not None and self.azvpn_autostart_allowed():
                 try:
                     self.boot("azvpn", allow_install=True)
                 except Exception as exc:  # noqa: BLE001
                     self._azvpn_repair(vpn, f"Could not start AZVPN. {exc}")
+            elif vpn is not None and not (self._our_proc_alive("azvpn") or self._azvpn_up(vpn)):
+                self._save(
+                    vpn,
+                    posture="repair",
+                    mode="vpn",
+                    url="/suite/azvpn",
+                    outcome=None,
+                    reason="AZVPN was not started or installed. Start suite needs explicit operator consent for AZVPN.",
+                    nxt=f"Set {AZVPN_OPT_IN_ENV}=1 before starting the suite, or open AZVPN and start it yourself.",
+                )
             for card in cards:
                 if card["slug"] == "azvpn":
                     continue
@@ -1448,6 +1471,10 @@ class Suite:
             if not install_card.get("download_url"):
                 install_card["download_url"] = AZVPN_SOURCE
                 note = " The catalog has no download, so this suite uses the AZVPN project archive."
+            if not install_card.get("sha256"):
+                pin = os.environ.get(AZVPN_SHA256_ENV, "").strip().lower()
+                if re.fullmatch(r"[a-f0-9]{64}", pin):
+                    install_card["sha256"] = pin
             self._save(
                 card,
                 posture="installing",
