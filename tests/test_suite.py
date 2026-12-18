@@ -356,6 +356,8 @@ def test_azvpn_starts_before_other_softwares(monkeypatch) -> None:
         return {"ok": True}
 
     monkeypatch.setattr(suite, "boot", fake)
+    # AUD-081: AZVPN auto-start on Start suite now needs explicit operator opt-in.
+    monkeypatch.setenv("AZINTERFACE_ENABLE_AZVPN", "1")
     suite._start_all()
     assert order[0] == ("azvpn", True)
     assert all(item[0] != "azvpn" or item is order[0] for item in order)
